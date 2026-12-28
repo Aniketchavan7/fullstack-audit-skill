@@ -604,6 +604,43 @@ RULES = [
     ),
 ]
 
+# Shared fragments for concurrency / TOCTOU file-level leads.
+RACE_VALUE_FIELDS = (
+    r"(?:balance|credits?|wallet(?:_?balance)?|funds|points|quota|usage(?:_?count)?"
+    r"|remaining(?:_?(?:uses|credits|quota|stock))?|stock|inventory"
+    r"|available_?(?:seats|stock|qty|quantity)|seats_?left|redemptions?|uses_?left|used_?count)"
+)
+RACE_NON_ATOMIC_MUTATION = (
+    rf"(?:(?:\.|->)\s*{RACE_VALUE_FIELDS}\s*(?:[-+]=|=\s*[^;\n]{{0,120}}(?:\.|->)\s*{RACE_VALUE_FIELDS}\s*[-+])"
+    rf"|\b{RACE_VALUE_FIELDS}\s*:\s*[^,\n}}]{{0,80}}(?:\.|->)\s*{RACE_VALUE_FIELDS}\s*[-+])"
+)
+RACE_ATOMIC_GUARD = R(
+    r"FOR\s+UPDATE\b|select_for_update\s*\(|with_for_update\s*\(|lockForUpdate\s*\("
+    r"|pessimistic_write|\bF\s*\(\s*['\"]|\$inc\b|\b(?:increment|decrement)\s*[:(]"
+    r"|SERIALIZABLE\b|WHERE\b[^;\n]*\b"
+    + RACE_VALUE_FIELDS
+    + r"\s*(?:>=|>|<=|<|=)",
+    I,
+)
+RACE_COUPON_CHECK = (
+    r"\bif\s*\(?[^\n]*(?:\b(?:coupon|voucher|promo(?:_?code)?|gift_?card|invite_?code|discount_?code)\b"
+    r"[^\n]*\b(?:used|is_?used|redeemed|is_?redeemed|claimed|active|valid|redemptions?|max_?uses|uses_?left|times_?used)\b"
+    r"|\b(?:is_?used|already_?used|is_?redeemed|already_?redeemed|redeemed_?at|claimed_?at)\b)"
+)
+RACE_COUPON_MUTATION = (
+    r"(?:\b(?:used|is_?used|redeemed|is_?redeemed|claimed)\s*(?:=|:)\s*(?:true|1)\b"
+    r"|\b(?:redeemed_?at|claimed_?at)\s*(?:=|:)\s*(?:new\s+Date|Date\.now|datetime|timezone\.now|now\()"
+    r"|\b(?:redemptions?|uses_?count|times_?used)\s*(?:\+=|=\s*[^;\n]{0,80}\+))"
+)
+RACE_COUPON_GUARD = R(
+    r"FOR\s+UPDATE\b|select_for_update\s*\(|with_for_update\s*\(|lockForUpdate\s*\("
+    r"|pessimistic_write|\bF\s*\(\s*['\"]|\$inc\b|\b(?:increment|decrement)\s*[:(]"
+    r"|SERIALIZABLE\b|ON\s+CONFLICT\b|IntegrityError\b|P2002\b|23505\b|ER_DUP_ENTRY\b"
+    r"|WHERE\b[^;\n]*\b(?:used|is_?used|redeemed|is_?redeemed|claimed)\s*=\s*(?:false|0|NULL)\b"
+    r"|WHERE\b[^;\n]*\b(?:redemptions?|uses_?count|times_?used)\s*<",
+    I,
+)
+
 # File-level heuristics: (id, category, exts, must_contain, must_not_contain, note)
 FILE_RULES = [
     ("fe-listener-no-cleanup", "Frontend: leaks", JS, R(r"(?:useEffect|onMounted|componentDidMount|ngOnInit|\$effect|onMount)\b[\s\S]*addEventListener\("), R(r"removeEventListener\(|AbortController|\{\s*once\s*:\s*true"), "Component adds event listeners in a lifecycle hook but never removes them."),
@@ -614,6 +651,26 @@ FILE_RULES = [
     # shortcut: sees only path-string routes verified in the same file, add file-based routes (Next.js) and Django/Laravel if leads are missed
     ("webhook-no-verification", "Webhooks", JS | PY, R(r"(?:(?:@(?!responses\b|respx\b)\w+|\b(?:app|\w*router|server|fastify))\.(?:post|all|route|api_route)|@Post)\(\s*[\"'`][^\"'`]*webhook", I), R(r"hmac\s*[.(]|import\s+hmac|timingSafeEqual|compare_digest|construct_?event|createVerify|svix|(?:verif|valid|check)\w*(?:signature|webhook)|signature\w*(?:verif|valid)|RequestValidator|twilio\.(?:webhook|validate)|webhooks\.unwrap", I), "Webhook route with no visible signature check in this file: can anyone post forged events?"),
     ("llm-unauthenticated-call", "AI / LLM", JS | PY, R(r"\A(?=[\s\S]*?(?:@\w+\.(?:route|get|post|put)\(\s*['\"]/|\b(?:app|router)\.(?:get|post|put)\(\s*['\"`]/|export\s+(?:async\s+)?function\s+(?:GET|POST)\b))[\s\S]*?\b(?:chat\.completions\.create|messages\.create|responses\.create|generate_content|generateText|streamText)\s*\("), R(r"login_required|auth_required|require_?auth|Depends\s*\(|get_?current_?user|current_user|getServerSession|getSession|verify_?(?:token|api_key)|require_?api_key|x-api-key|Authorization|rate_?limit|limiter\.limit|Ratelimit|throttle", I), "Route calls an LLM provider with no visible auth or rate-limit guard in this file: can anonymous callers exhaust credits?"),
+    (
+        "race-non-atomic-balance",
+        "Business logic",
+        JS | PY | PHP,
+        R(
+            r"\A(?=[\s\S]*?(?:\.(?:save|update|updateOne|updateMany|findByIdAndUpdate|findOneAndUpdate|execute|query|commit)\s*\(|->(?:save|update)\s*\(|\bUPDATE\s+\w+\s+SET\b))"
+            rf"[\s\S]*?{RACE_NON_ATOMIC_MUTATION}",
+            I,
+        ),
+        RACE_ATOMIC_GUARD,
+        "Non-atomic read-modify-write on balance/quota/inventory with no visible row lock or atomic update in this file (TOCTOU lead; verify whether SELECT ... FOR UPDATE, F(), atomic increment/decrement, or a guarded UPDATE ... WHERE runs elsewhere).",
+    ),
+    (
+        "race-coupon-redeem-toctou",
+        "Business logic",
+        JS | PY | PHP,
+        R(rf"\A(?=[\s\S]*?{RACE_COUPON_CHECK})[\s\S]*?{RACE_COUPON_MUTATION}", I),
+        RACE_COUPON_GUARD,
+        "Check-then-act coupon/voucher/promo redemption with no visible lock, conditional UPDATE ... WHERE, or unique-constraint conflict handling in this file (race lead; verify DB constraints or caller transactions).",
+    ),
 ]
 
 # Where a FILE_RULES hit is reported. By default that is the first place the rule's own
@@ -623,6 +680,8 @@ FILE_RULE_LOCATORS = {
     "fe-listener-no-cleanup": R(r"addEventListener\("),
     "fe-interval-no-clear": R(r"setInterval\("),
     "llm-unauthenticated-call": R(r"\b(?:chat\.completions\.create|messages\.create|responses\.create|generate_content|generateText|streamText)\s*\("),
+    "race-non-atomic-balance": R(RACE_NON_ATOMIC_MUTATION, I),
+    "race-coupon-redeem-toctou": R(RACE_COUPON_MUTATION, I),
 }
 
 SECRET_RULES = [
